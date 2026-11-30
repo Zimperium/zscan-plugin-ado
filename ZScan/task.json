@@ -1,0 +1,285 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/azure-pipelines-task-lib/master/tasks.schema.json",
+  "id": "eb4b2d99-2413-49a3-8f2a-aa1d9ec30440",
+  "name": "ZScan",
+  "friendlyName": "Zimperium zScan",
+  "description": "Upload mobile application builds to zScan, wait for analysis, and download scan reports.",
+  "helpMarkDown": "[Documentation](https://github.com/Zimperium/zscan-plugin-ado)",
+  "category": "Build",
+  "visibility": [
+    "Build",
+    "Release"
+  ],
+  "runsOn": [
+    "Agent"
+  ],
+  "author": "Zimperium",
+  "version": {
+    "Major": 1,
+    "Minor": 0,
+    "Patch": 0
+  },
+  "minimumAgentVersion": "2.115.0",
+  "instanceNameFormat": "zScan $(inputFile)",
+  "groups": [
+    {
+      "name": "advanced",
+      "displayName": "Advanced",
+      "isExpanded": false
+    }
+  ],
+  "inputs": [
+    {
+      "name": "clientId",
+      "type": "string",
+      "label": "Client ID",
+      "defaultValue": "",
+      "required": true,
+      "helpMarkDown": "zConsole API client ID."
+    },
+    {
+      "name": "clientSecret",
+      "type": "string",
+      "label": "Client secret",
+      "defaultValue": "",
+      "required": true,
+      "properties": {
+        "IsSecret": "true"
+      },
+      "helpMarkDown": "zConsole API client secret. Store this in a secret pipeline variable."
+    },
+    {
+      "name": "inputFile",
+      "type": "string",
+      "label": "Application file(s)",
+      "defaultValue": "",
+      "required": true,
+      "helpMarkDown": "Path or wildcard pattern for the APK, IPA, or other supported application file(s). Paths are relative to the repository workspace unless absolute."
+    },
+    {
+      "name": "consoleUrl",
+      "type": "string",
+      "label": "zConsole URL",
+      "defaultValue": "",
+      "required": false,
+      "helpMarkDown": "zConsole base URL, such as https://ziap.zimperium.com. Defaults to zc202 unless a client environment is provided."
+    },
+    {
+      "name": "teamName",
+      "type": "string",
+      "label": "Team",
+      "defaultValue": "Default",
+      "required": false,
+      "helpMarkDown": "Team assigned to a new application."
+    },
+    {
+      "name": "reportFormat",
+      "type": "string",
+      "label": "Report format(s)",
+      "defaultValue": "sarif",
+      "required": false,
+      "helpMarkDown": "sarif, json, pdf, a comma/space-separated list, or all."
+    },
+    {
+      "name": "reportLocation",
+      "type": "string",
+      "label": "Report directory",
+      "defaultValue": "$(Build.ArtifactStagingDirectory)",
+      "required": false,
+      "helpMarkDown": "Directory for generated reports."
+    },
+    {
+      "name": "reportFileName",
+      "type": "string",
+      "label": "Report filename",
+      "defaultValue": "",
+      "required": false,
+      "helpMarkDown": "Optional report filename. When multiple input files or formats are selected, unique input/format suffixes are added."
+    },
+    {
+      "name": "waitForReport",
+      "type": "boolean",
+      "label": "Wait for reports",
+      "defaultValue": "true",
+      "required": false,
+      "helpMarkDown": "Wait for analysis and download reports. Scan evaluation also requires waiting."
+    },
+    {
+      "name": "failOnScanFindings",
+      "type": "boolean",
+      "label": "Fail on scan findings",
+      "defaultValue": "false",
+      "required": false,
+      "helpMarkDown": "Fail the task when findings meet the configured evaluation mode and minimum severity."
+    },
+    {
+      "name": "scanEvaluationMode",
+      "type": "pickList",
+      "label": "Scan evaluation mode",
+      "defaultValue": "any_finding",
+      "required": false,
+      "options": {
+        "any_finding": "Any finding",
+        "unaccepted_finding_only": "Unaccepted findings only"
+      },
+      "helpMarkDown": "Used when failing the task on findings."
+    },
+    {
+      "name": "minimumSeverity",
+      "type": "pickList",
+      "label": "Minimum severity",
+      "defaultValue": "low",
+      "required": false,
+      "options": {
+        "informational": "Informational",
+        "low": "Low",
+        "medium": "Medium",
+        "high": "High",
+        "critical": "Critical"
+      },
+      "helpMarkDown": "Minimum severity included in scan evaluation. Best Practices findings are excluded."
+    },
+    {
+      "name": "branchName",
+      "type": "string",
+      "label": "Branch name",
+      "defaultValue": "$(Build.SourceBranchName)",
+      "required": false,
+      "helpMarkDown": "Source branch for this build."
+    },
+    {
+      "name": "buildNumber",
+      "type": "string",
+      "label": "Build number",
+      "defaultValue": "$(Build.BuildNumber)",
+      "required": false,
+      "helpMarkDown": "Build number associated with the application."
+    },
+    {
+      "name": "environment",
+      "type": "string",
+      "label": "Target environment",
+      "defaultValue": "",
+      "required": false,
+      "helpMarkDown": "Optional target environment, such as uat, dev, or prod."
+    },
+    {
+      "name": "clientEnv",
+      "type": "string",
+      "label": "Legacy console environment",
+      "defaultValue": "",
+      "required": false,
+      "groupName": "advanced",
+      "helpMarkDown": "Legacy environment mnemonic used to build the console URL when no URL is provided."
+    },
+    {
+      "name": "serverUrl",
+      "type": "string",
+      "label": "Legacy server URL",
+      "defaultValue": "",
+      "required": false,
+      "groupName": "advanced",
+      "helpMarkDown": "Legacy alias for the zConsole URL."
+    },
+    {
+      "name": "retryAttempts",
+      "type": "string",
+      "label": "Retry attempts",
+      "defaultValue": "3",
+      "required": false,
+      "groupName": "advanced",
+      "helpMarkDown": "Number of attempts for transient API/upload failures (1-10)."
+    },
+    {
+      "name": "retryDelaySeconds",
+      "type": "string",
+      "label": "Initial retry delay (seconds)",
+      "defaultValue": "5",
+      "required": false,
+      "groupName": "advanced",
+      "helpMarkDown": "Initial retry delay (0-60 seconds)."
+    },
+    {
+      "name": "retryBackoffFactor",
+      "type": "string",
+      "label": "Retry backoff factor",
+      "defaultValue": "2",
+      "required": false,
+      "groupName": "advanced",
+      "helpMarkDown": "Exponential retry multiplier (1-5)."
+    },
+    {
+      "name": "statusTimeoutMinutes",
+      "type": "string",
+      "label": "Assessment timeout (minutes)",
+      "defaultValue": "45",
+      "required": false,
+      "groupName": "advanced",
+      "helpMarkDown": "Maximum assessment wait (1-360 minutes)."
+    },
+    {
+      "name": "statusPollIntervalSeconds",
+      "type": "string",
+      "label": "Assessment poll interval (seconds)",
+      "defaultValue": "30",
+      "required": false,
+      "groupName": "advanced",
+      "helpMarkDown": "Assessment status polling interval (5-300 seconds)."
+    },
+    {
+      "name": "reportTimeoutMinutes",
+      "type": "string",
+      "label": "Report timeout (minutes)",
+      "defaultValue": "20",
+      "required": false,
+      "groupName": "advanced",
+      "helpMarkDown": "Maximum wait for each report (1-180 minutes)."
+    },
+    {
+      "name": "reportPollIntervalSeconds",
+      "type": "string",
+      "label": "Report poll interval (seconds)",
+      "defaultValue": "6",
+      "required": false,
+      "groupName": "advanced",
+      "helpMarkDown": "Report polling interval (1-120 seconds)."
+    },
+    {
+      "name": "networkTimeout",
+      "type": "string",
+      "label": "HTTP timeout (seconds)",
+      "defaultValue": "600",
+      "required": false,
+      "groupName": "advanced",
+      "helpMarkDown": "Timeout for an individual HTTP request."
+    },
+    {
+      "name": "pollingInterval",
+      "type": "string",
+      "label": "Legacy polling interval (seconds)",
+      "defaultValue": "0",
+      "required": false,
+      "groupName": "advanced",
+      "helpMarkDown": "Legacy alias for assessment polling interval. Prefer Assessment poll interval."
+    },
+    {
+      "name": "reportTimeout",
+      "type": "string",
+      "label": "Legacy assessment timeout (seconds)",
+      "defaultValue": "0",
+      "required": false,
+      "groupName": "advanced",
+      "helpMarkDown": "Legacy alias for assessment timeout. Prefer Assessment timeout."
+    }
+  ],
+  "execution": {
+    "PowerShell3": {
+      "target": "run.ps1",
+      "workingDirectory": "$(Build.SourcesDirectory)",
+      "errorActionPreference": "stop",
+      "failOnStderr": false,
+      "ignoreLASTEXITCODE": false,
+      "pwsh": true
+    }
+  }
+}

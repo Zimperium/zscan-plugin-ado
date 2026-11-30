@@ -1,403 +1,536 @@
 param(
-    [string]$server_url = "https://zc202.zimperium.com", # zConsole URL
-    [string]$client_id = $env:ZSCAN_CLIENT_ID, # Client ID from zConsole - Authorizations Tab
-    [string]$secret = $env:ZSCAN_CLIENT_SECRET, # Secret from zConsole - Authorizations Tab
-    [string]$team_name = "Default", # Team name to assign the application to
-    [Parameter(Mandatory)][string]$input_file, # Path to the APK/IPA file
-    [string]$report_format = "sarif", # Output format [json, sarif, pdf]
-    [string]$report_location = '.', # Location (folder) to save the report
-    [string]$report_file_name, # File name to save the report
-    [bool]$wait_for_report = $true, # Wait for and download the report; exit after upload if false
-    [int]$report_timeout = 3600, # Maximum time to wait for report generation (in seconds)
-    [int]$polling_interval = 30, # Interval to wait for report (in seconds)
-    [int]$network_timeout = 600, # Timeout for HTTP requests (in seconds)
-    [string]$branch_name, # Branch name (optional)
-    [string]$build_number, # Build number (optional)
-    [string]$environment # Environment (optional)
+    [string]$server_url, # Legacy Azure DevOps parameter
+    [string]$console_url,
+    [string]$client_env,
+    [string]$client_id = $env:ZSCAN_CLIENT_ID,
+    [string]$secret = $env:ZSCAN_CLIENT_SECRET,
+    [string]$team_name = "Default",
+    [Parameter(Mandatory)][string]$input_file,
+    [string]$report_format = "sarif",
+    [string]$report_location = ".",
+    [string]$report_file_name,
+    [object]$wait_for_report = "true",
+    [int]$report_timeout,
+    [int]$polling_interval,
+    [int]$network_timeout = 600,
+    [string]$branch_name,
+    [string]$build_number,
+    [string]$environment,
+    [object]$fail_on_scan_findings = "false",
+    [string]$scan_evaluation_mode = "any_finding",
+    [string]$minimum_severity = "low",
+    [int]$retry_attempts = 3,
+    [int]$retry_delay_seconds = 5,
+    [double]$retry_backoff_factor = 2,
+    [int]$status_timeout_minutes = 45,
+    [int]$status_poll_interval_seconds = 30,
+    [int]$report_timeout_minutes = 20,
+    [int]$report_poll_interval_seconds = 6
 )
 
-# Exit on error
 $ErrorActionPreference = "Stop"
+$transientHttpStatuses = @(408, 429, 500, 502, 503, 504)
+$transientReportStatuses = @(0, 404, 425, 408, 429, 500, 502, 503, 504)
+$supportedFormats = @("sarif", "json", "pdf")
+$tokenForRedaction = $null
 
-# Debug?
-Write-Debug "Debug mode enabled."
-Write-Debug $PWD
-
-# internal constants
-[string]$login_url = "/api/auth/v1/api_keys/login"
-[string]$refresh_token_url = "/api/auth/v1/api_keys/access"
-[string]$upload_url = "/api/zdev-upload/public/v1/uploads/build"
-[string]$status_url = "/api/zdev-app/public/v1/assessments/status?buildId="
-[string]$teams_url = "/api/auth/public/v1/teams"
-[string]$complete_upload_url = "/api/zdev-app/public/v1/apps"
-[string]$download_assessment_url = "/api/zdev-app/public/v1/assessments"
-
-[int]$processing_delay = 30 # seconds; periodic delays to allow the server to process the previous request
-[int]$http_retry_count = 3 # number of times to retry HTTP requests
-[int]$max_files = 5 # Maximum number of files to process if wildcard matches multiple
-[int]$token_refresh_interval = 15 # minutes; how often to refresh the access token as a precaution
-[string]$ciToolId = "ADO"
-[string]$ciToolName = "Azure DevOps"
-
-# internal variables
-[string]$AssessmentID = ""
-[string]$ScanStatus = "Submitted"
-
-# Input Validation
-# Input file must be specified
-if (-not $input_file) {
-    Write-Error "Please provide the path to the APK/IPA file(s) as a command-line argument."
-    exit 1
+function Get-PropertyValue {
+    param($Object, [string]$Name)
+    if ($null -eq $Object -or $null -eq $Object.PSObject.Properties[$Name]) { return $null }
+    return $Object.PSObject.Properties[$Name].Value
 }
 
-# Credentials must be specified
-if (-not $client_id -or -not $secret) {
-    Write-Error "Please provide client id and secret via environment variables or as command-line parameters. Refer to the documentation for details."
-    exit 1
-}
-
-# Output format must be one of [json, sarif, pdf]
-$report_format = $report_format.ToLowerInvariant()
-if ($report_format -ne "json" -and $report_format -ne "sarif" -and $report_format -ne "pdf") {
-    Write-Error "Output format must be one of [json, sarif, pdf]."
-    exit 1
-}
-
-# Minimum wait time is 30 seconds; we don't want to DDOS our own servers
-if ($polling_interval -lt 30) {
-    Write-Information "Wait interval is less than 30 seconds. Setting it to 30 seconds."
-    $polling_interval = 30
-}
-
-# Remove trailing spaces and slashes
-$server_url = $server_url.TrimEnd(' ', '/')
-Write-Output "Using zConsole at $server_url"
-
-# Resolve input files using the pattern
-Write-Debug "Attempting to resolve input file(s) from pattern: $input_file"
-$resolved_files = Get-ChildItem -Path $input_file -File -ErrorAction SilentlyContinue
-if (-not $resolved_files) {
-    Write-Error "No files found matching input: $input_file"
-    exit 1
-}
-
-# Check if the number of matched files exceeds max_files
-if ($resolved_files.Count -gt $max_files) {
-    Write-Error "Found $($resolved_files.Count) files matching '$input_file'. This exceeds the maximum of $max_files allowed. Please provide a more specific pattern and try again."
-    exit 1
-}
-
-# If we're here, the number of files is acceptable (<= max_files)
-$files_to_process = $resolved_files 
-
-Write-Output "The following $($files_to_process.Count) file(s) will be processed:"
-$files_to_process | ForEach-Object { Write-Output "- $($_.FullName)" }
-
-# Login to obtain bearer token
-$response = Invoke-RestMethod -Uri "$server_url$login_url" -Method Post `
-    -MaximumRetryCount $http_retry_count `
-    -ContentType "application/json" `
-    -Body (@{ clientId = $client_id; secret = $secret } | ConvertTo-Json)
-    
-$secret = $null
-Write-Debug "Login Response: $response"
-
-# Check if the login was successful
-if ($response) {
-    $access_token = $response.accessToken
-    $refresh_token = $response.refreshToken
-
-    # Check if access token is found
-    if ($access_token) {
-        Write-Output "Successfully obtained access token."
-
-        # convert to secure string as required by Invoke-RestMethod
-        $access_token = ConvertTo-SecureString $access_token -AsPlainText -Force
-    } else {
-        Write-Error "Access token not found in response."
-        exit 3
+function Get-SafeErrorMessage {
+    param([Parameter(Mandatory)]$ErrorRecord)
+    $message = $ErrorRecord.Exception.Message
+    foreach ($value in @($client_id, $secret, $tokenForRedaction)) {
+        if ($value) { $message = $message.Replace([string]$value, "***") }
     }
-} else {
-    Write-Error "Unable to obtain access token."
+    $message = [regex]::Replace($message, '(https?://[^\s?#]+)[?#][^\s]*', '$1[redacted]')
+    return [regex]::Replace($message, '(Bearer\s+)[A-Za-z0-9._~+/=-]+', '$1***', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+}
+
+function Test-TransientNetworkError {
+    param([Parameter(Mandatory)]$ErrorRecord)
+    $exception = $ErrorRecord.Exception
+    while ($null -ne $exception) {
+        if ($exception -is [System.Net.WebException]) {
+            return $exception.Status -in @(
+                [System.Net.WebExceptionStatus]::Timeout,
+                [System.Net.WebExceptionStatus]::ConnectFailure,
+                [System.Net.WebExceptionStatus]::NameResolutionFailure,
+                [System.Net.WebExceptionStatus]::ConnectionClosed,
+                [System.Net.WebExceptionStatus]::ReceiveFailure,
+                [System.Net.WebExceptionStatus]::SendFailure,
+                [System.Net.WebExceptionStatus]::ProxyNameResolutionFailure
+            )
+        }
+        if ($exception -is [System.Net.Sockets.SocketException]) {
+            return $exception.SocketErrorCode -in @(
+                [System.Net.Sockets.SocketError]::ConnectionReset,
+                [System.Net.Sockets.SocketError]::ConnectionRefused,
+                [System.Net.Sockets.SocketError]::TimedOut,
+                [System.Net.Sockets.SocketError]::HostNotFound,
+                [System.Net.Sockets.SocketError]::TryAgain,
+                [System.Net.Sockets.SocketError]::NetworkUnreachable,
+                [System.Net.Sockets.SocketError]::HostUnreachable
+            )
+        }
+        if ($exception -is [System.Net.Http.HttpRequestException]) {
+            $inner = $exception.InnerException
+            while ($null -ne $inner) {
+                if ($inner -is [System.Security.Authentication.AuthenticationException]) { return $false }
+                $inner = $inner.InnerException
+            }
+            return $true
+        }
+        $exception = $exception.InnerException
+    }
+    return $false
+}
+
+function Invoke-ZScanRequest {
+    param(
+        [Parameter(Mandatory)][scriptblock]$Operation,
+        [Parameter(Mandatory)][string]$Label,
+        [int[]]$RetryableStatusCodes = $transientHttpStatuses,
+        [switch]$ReturnHttpErrors
+    )
+    for ($attempt = 1; $attempt -le $retry_attempts; $attempt++) {
+        try {
+            $response = & $Operation
+        } catch {
+            if (-not (Test-TransientNetworkError $_)) { throw }
+            if ($attempt -ge $retry_attempts) {
+                if ($ReturnHttpErrors) { return [pscustomobject]@{ StatusCode = 0; Body = $null } }
+                throw
+            }
+            $delay = [Math]::Min($retry_delay_seconds * [Math]::Pow($retry_backoff_factor, $attempt - 1), 60)
+            Write-Warning "$Label had a transient network error. Retrying in $([Math]::Ceiling($delay))s (attempt $($attempt + 1) of $retry_attempts)."
+            if ($delay -gt 0) { Start-Sleep -Seconds ([Math]::Ceiling($delay)) }
+            continue
+        }
+        $status = [int]$response.StatusCode
+        if (($status -ge 200 -and $status -lt 300) -or $ReturnHttpErrors) { return $response }
+        if ($status -eq 401 -or $status -eq 403) {
+            throw "$Label failed authentication (HTTP $status). Verify API credentials and permissions."
+        }
+        if ($status -notin $RetryableStatusCodes) { throw "$Label failed with HTTP status $status." }
+        if ($attempt -ge $retry_attempts) { throw "$Label failed after $retry_attempts attempt(s). Last HTTP status: $status." }
+        $delay = [Math]::Min($retry_delay_seconds * [Math]::Pow($retry_backoff_factor, $attempt - 1), 60)
+        Write-Warning "$Label failed with transient HTTP status $status. Retrying in $([Math]::Ceiling($delay))s (attempt $($attempt + 1) of $retry_attempts)."
+        if ($delay -gt 0) { Start-Sleep -Seconds ([Math]::Ceiling($delay)) }
+    }
+}
+
+function Get-ZScanReportFormats {
+    param([string]$Value)
+    $formats = @($Value.ToLowerInvariant() -split '[\s,;|]+' | Where-Object { $_ })
+    if ($formats -contains "all") { return $supportedFormats }
+    $invalid = @($formats | Where-Object { $_ -notin $supportedFormats } | Select-Object -Unique)
+    if ($invalid.Count -gt 0) {
+        Write-Warning "Ignoring unsupported report_format value(s): $($invalid -join ', '). Supported values are json, sarif, pdf, or all."
+    }
+    $result = @($formats | Where-Object { $_ -in $supportedFormats } | Select-Object -Unique)
+    if ($result.Count -eq 0) {
+        Write-Warning "No supported report formats were provided; defaulting to sarif."
+        return @("sarif")
+    }
+    return $result
+}
+
+function Get-ReportPath {
+    param([string]$InputPath, [string]$AssessmentId, [string]$Format, [int]$FileCount, [int]$FormatCount)
+    $inputBase = [System.IO.Path]::GetFileNameWithoutExtension($InputPath)
+    if (-not $report_file_name) {
+        $name = "zscan-results-$inputBase-$AssessmentId.$Format"
+    } elseif ($FileCount -eq 1 -and $FormatCount -eq 1) {
+        $name = [System.IO.Path]::GetFileName($report_file_name)
+    } else {
+        $base = [System.IO.Path]::GetFileNameWithoutExtension($report_file_name)
+        if ($FileCount -gt 1) { $base = "${base}_${inputBase}" }
+        if ($FormatCount -gt 1) { $base = "${base}_${Format}" }
+        $name = "$base.$Format"
+    }
+    return Join-Path $report_location $name
+}
+
+function Refresh-ZScanAccessToken {
+    if (((Get-Date) - $lastRefresh).TotalMinutes -lt 15 -or -not $refreshToken) { return }
+    try {
+        $refresh = Invoke-ZScanApi -Uri "$server_url/api/auth/v1/api_keys/access" -Method Post `
+            -Body (@{ refreshToken = $refreshToken } | ConvertTo-Json -Compress) -Label "Token refresh"
+        $token = Get-PropertyValue $refresh.Body "accessToken"
+        if (-not $token) { throw "Token refresh response did not contain an access token." }
+        $script:tokenForRedaction = [string]$token
+        $script:access_token = ConvertTo-SecureString $token -AsPlainText -Force
+        $script:refreshToken = Get-PropertyValue $refresh.Body "refreshToken"
+        $script:lastRefresh = Get-Date
+    } catch {
+        Write-Warning "Token refresh failed: $(Get-SafeErrorMessage $_). Continuing with the current token."
+        $script:lastRefresh = Get-Date
+    }
+}
+
+function Get-FindingSeverity {
+    param($Finding)
+    $severity = Get-PropertyValue $Finding "severity"
+    if ($severity -is [string]) {
+        $value = $severity.Trim().ToLowerInvariant()
+        if ($value -in @("informational", "low", "medium", "high", "critical", "best practices")) { return $value }
+        return "unknown"
+    }
+    $ordinal = Get-PropertyValue $Finding "severityOrdinal"
+    if ($null -ne $ordinal -and [string]$ordinal -match '^\d+$' -and [int]$ordinal -ge 0 -and [int]$ordinal -le 5) {
+        return @("informational", "low", "medium", "high", "critical", "best practices")[[int]$ordinal]
+    }
+    return "unknown"
+}
+
+function Test-ScanFindings {
+    param($Report, [string]$InputPath, [string]$AssessmentId)
+    $ranks = @{
+        informational = 0; low = 1; medium = 2; high = 3; critical = 4
+        "best practices" = -2; unknown = -1
+    }
+    $summary = @{}
+    foreach ($severity in $ranks.Keys) { $summary[$severity] = @{ total = 0; unaccepted = 0 } }
+    $threshold = $ranks[$minimum_severity]
+    $matched = $false
+    foreach ($finding in @(Get-PropertyValue $Report "findings")) {
+        $severity = Get-FindingSeverity $finding
+        $summary[$severity].total++
+        $accepted = Get-PropertyValue $finding "accepted_status"
+        if ($accepted -ceq $false) { $summary[$severity].unaccepted++ }
+        if ($ranks[$severity] -ge $threshold -and $ranks[$severity] -ge 0 -and
+            ($scan_evaluation_mode -ne "unaccepted_finding_only" -or $accepted -ceq $false)) {
+            $matched = $true
+        }
+    }
+    Write-Host "Scan Summary for assessment ${AssessmentId}:"
+    foreach ($severity in @("informational", "low", "medium", "high", "critical", "best practices", "unknown")) {
+        $counts = $summary[$severity]
+        if ($counts.total -gt 0) { Write-Host "  ${severity}: total=$($counts.total), unaccepted=$($counts.unaccepted)" }
+    }
+    if ($matched) {
+        Write-Warning "Scan findings met the configured criteria (mode=$scan_evaluation_mode, minimum severity=$minimum_severity) for $InputPath."
+    } else {
+        Write-Host "Scan findings did not meet the configured criteria (mode=$scan_evaluation_mode, minimum severity=$minimum_severity) for $InputPath."
+    }
+    return $matched
+}
+
+function Invoke-ZScanApi {
+    param([string]$Uri, [string]$Method = "Get", [string]$Body, [switch]$Authenticated, [switch]$ReturnHttpErrors, [string]$Label = "zScan request")
+    if ($Authenticated) { Refresh-ZScanAccessToken }
+    Invoke-ZScanRequest -Label $Label -ReturnHttpErrors:$ReturnHttpErrors -Operation {
+        $status = 0
+        $parameters = @{
+            Uri = $Uri; Method = $Method; TimeoutSec = $network_timeout
+            SkipHttpErrorCheck = $true; StatusCodeVariable = "status"
+        }
+        if ($Authenticated) {
+            $parameters.Authentication = "Bearer"
+            $parameters.Token = $access_token
+            $parameters.AllowUnencryptedAuthentication = $server_url.StartsWith("http://")
+        }
+        if ($Body) {
+            $parameters.ContentType = "application/json"
+            $parameters.Body = $Body
+        }
+        $content = Invoke-RestMethod @parameters
+        [pscustomobject]@{ StatusCode = [int]$status; Body = $content }
+    }
+}
+
+function Download-ZScanReport {
+    param([string]$Format, [string]$AssessmentId, [string]$Destination)
+    $tempPath = "$Destination.$([guid]::NewGuid().ToString('N')).tmp"
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    $lastStatus = 0
+    Start-Sleep -Seconds $report_poll_interval_seconds
+    try {
+        while ($watch.Elapsed.TotalSeconds -lt $reportTimeoutSeconds) {
+            if ($Format -eq "pdf") {
+                $metadata = Invoke-ZScanApi -Uri "$server_url/api/zdev-app/public/v1/assessments/$AssessmentId/report" `
+                    -Authenticated -ReturnHttpErrors -Label "PDF report metadata request"
+                $lastStatus = [int]$metadata.StatusCode
+                if ($lastStatus -ge 200 -and $lastStatus -lt 300) {
+                    $reportUrl = Get-PropertyValue $metadata.Body "cdn_link"
+                    if (-not $reportUrl) { throw "PDF report URL was not returned for assessment $AssessmentId." }
+                    $download = Invoke-ZScanRequest -Label "PDF report download" -ReturnHttpErrors -Operation {
+                        $response = Invoke-WebRequest -Uri $reportUrl -TimeoutSec $network_timeout -SkipHttpErrorCheck `
+                            -PassThru -OutFile $tempPath
+                        [pscustomobject]@{ StatusCode = [int]$response.StatusCode }
+                    }
+                    $lastStatus = [int]$download.StatusCode
+                }
+            } else {
+                Refresh-ZScanAccessToken
+                $download = Invoke-ZScanRequest -Label "$($Format.ToUpperInvariant()) report download" -ReturnHttpErrors -Operation {
+                    $response = Invoke-WebRequest -Uri "$server_url/api/zdev-app/public/v1/assessments/$AssessmentId/$Format" `
+                        -Authentication Bearer -Token $access_token -TimeoutSec $network_timeout `
+                        -AllowUnencryptedAuthentication:$($server_url.StartsWith("http://")) `
+                        -SkipHttpErrorCheck -PassThru -OutFile $tempPath
+                    [pscustomobject]@{ StatusCode = [int]$response.StatusCode }
+                }
+                $lastStatus = [int]$download.StatusCode
+            }
+
+            if ($lastStatus -eq 200) {
+                if (-not (Test-Path -LiteralPath $tempPath -PathType Leaf) -or (Get-Item -LiteralPath $tempPath).Length -eq 0) {
+                    throw "$($Format.ToUpperInvariant()) report for assessment $AssessmentId was empty."
+                }
+                Move-Item -LiteralPath $tempPath -Destination $Destination -Force
+                return
+            }
+            if ($lastStatus -eq 401 -or $lastStatus -eq 403) { throw "Report download failed authentication (HTTP $lastStatus)." }
+            if ($lastStatus -notin $transientReportStatuses) { throw "Report download failed with HTTP status $lastStatus." }
+            Write-Output "$($Format.ToUpperInvariant()) report is not ready (HTTP $lastStatus); retrying."
+            if (Test-Path -LiteralPath $tempPath) { Remove-Item -LiteralPath $tempPath -Force }
+            Start-Sleep -Seconds $report_poll_interval_seconds
+        }
+        $timeoutText = "$report_timeout_minutes minute(s)"
+        throw "Timed out after $timeoutText waiting for the $($Format.ToUpperInvariant()) report for assessment $AssessmentId (last status $lastStatus)."
+    } finally {
+        if (Test-Path -LiteralPath $tempPath) { Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+$exitCode = 0
+$reportFiles = [System.Collections.Generic.List[string]]::new()
+try {
+    if (-not $input_file) { throw "Please provide the path to the APK/IPA file(s)." }
+    if (-not $client_id -or -not $secret) { throw "Provide client_id and secret as parameters or ZSCAN_CLIENT_ID and ZSCAN_CLIENT_SECRET environment variables." }
+    if ($console_url) { $server_url = $console_url }
+    if (-not $server_url) {
+        $server_url = if ($client_env) { "https://$client_env.zimperium.com" } else { "https://zc202.zimperium.com" }
+    }
+    $server_url = $server_url.TrimEnd(' ', '/')
+    if ($server_url -notmatch '^https?://') { throw "Console URL must start with http:// or https://." }
+    if ($retry_attempts -lt 1 -or $retry_attempts -gt 10) { throw "retry_attempts must be between 1 and 10." }
+    if ($retry_delay_seconds -lt 0 -or $retry_delay_seconds -gt 60) { throw "retry_delay_seconds must be between 0 and 60." }
+    if ([double]::IsNaN($retry_backoff_factor) -or [double]::IsInfinity($retry_backoff_factor) -or
+        $retry_backoff_factor -lt 1 -or $retry_backoff_factor -gt 5) {
+        throw "retry_backoff_factor must be between 1 and 5."
+    }
+    if ($network_timeout -lt 1) { throw "network_timeout must be greater than zero." }
+    if ($polling_interval -lt 0 -or $report_timeout -lt 0) { throw "Legacy timeout and polling values cannot be negative." }
+    if ($polling_interval -gt 0) { $status_poll_interval_seconds = $polling_interval }
+    if ($report_timeout -gt 21600) { throw "Legacy report_timeout must not exceed 21600 seconds (360 minutes)." }
+    $statusTimeoutSeconds = $status_timeout_minutes * 60
+    if ($report_timeout -gt 0) { $statusTimeoutSeconds = $report_timeout }
+    $reportTimeoutSeconds = $report_timeout_minutes * 60
+    if ($status_timeout_minutes -lt 1 -or $status_timeout_minutes -gt 360) { throw "status_timeout_minutes must be between 1 and 360." }
+    if ($report_timeout_minutes -lt 1 -or $report_timeout_minutes -gt 180) { throw "report_timeout_minutes must be between 1 and 180." }
+    if ($status_poll_interval_seconds -lt 5 -or $status_poll_interval_seconds -gt 300) { throw "status_poll_interval_seconds must be between 5 and 300." }
+    if ($report_poll_interval_seconds -lt 1 -or $report_poll_interval_seconds -gt 120) { throw "report_poll_interval_seconds must be between 1 and 120." }
+
+    $wait_for_report = ([string]$wait_for_report).Trim().ToLowerInvariant()
+    $fail_on_scan_findings = ([string]$fail_on_scan_findings).Trim().ToLowerInvariant()
+    if ($wait_for_report -notin @("true", "false")) { throw "wait_for_report must be true or false." }
+    if ($fail_on_scan_findings -notin @("true", "false")) { throw "fail_on_scan_findings must be true or false." }
+    $wait_for_report = $wait_for_report -eq "true"
+    $fail_on_scan_findings = $fail_on_scan_findings -eq "true"
+
+    $scan_evaluation_mode = $scan_evaluation_mode.Trim().ToLowerInvariant()
+    if ($scan_evaluation_mode -notin @("any_finding", "unaccepted_finding_only")) {
+        Write-Warning "Invalid scan_evaluation_mode; defaulting to any_finding."
+        $scan_evaluation_mode = "any_finding"
+    }
+    $minimum_severity = $minimum_severity.Trim().ToLowerInvariant()
+    if ($minimum_severity -notin @("informational", "low", "medium", "high", "critical")) {
+        Write-Warning "Invalid minimum_severity; defaulting to low."
+        $minimum_severity = "low"
+    }
+    $formats = @(Get-ZScanReportFormats $report_format)
+    $files = @(Get-ChildItem -Path $input_file -File -ErrorAction SilentlyContinue)
+    if ($files.Count -eq 0) { throw "No files found matching input: $input_file" }
+    if ($files.Count -gt 5) { throw "Pattern matched $($files.Count) files, exceeding the maximum of 5. Narrow the input pattern." }
+    if (-not (Test-Path -LiteralPath $report_location -PathType Container)) {
+        $null = New-Item -ItemType Directory -Path $report_location -Force
+    }
+
+    $login = Invoke-ZScanApi -Uri "$server_url/api/auth/v1/api_keys/login" -Method Post `
+        -Body (@{ clientId = $client_id; secret = $secret } | ConvertTo-Json -Compress) -Label "Authentication request"
+    $secret = $null
+    $token = Get-PropertyValue $login.Body "accessToken"
+    $refreshToken = Get-PropertyValue $login.Body "refreshToken"
+    if (-not $token) { throw "Authentication response did not contain an access token." }
+    $tokenForRedaction = [string]$token
+    $access_token = ConvertTo-SecureString $token -AsPlainText -Force
+    $lastRefresh = Get-Date
+    Write-Output "Authenticated to zScan at $server_url."
+} catch {
+    Write-Error (Get-SafeErrorMessage $_) -ErrorAction Continue
     exit 3
 }
 
-$global_exit_code = 0
-$all_report_files = [System.Collections.Generic.List[string]]::new()
-$processed_file_count = 0
-
-foreach ($current_file_info in $files_to_process) {
-    $current_input_file = $current_file_info.FullName
-    $processed_file_count++
-    Write-Output "--- Processing file $processed_file_count of $($files_to_process.Count): $current_input_file ---"
-
-    # Reset per-file state variables
-    $AssessmentID = ""
-    $ScanStatus = "Submitted"
-    $zdevAppId = $null # Ensure it's reset for each file
-    $buildId = $null   # Ensure it's reset for each file
-
-    $upload_response = Invoke-RestMethod -Uri "$server_url$upload_url" -Method Post `
-        -Authentication Bearer -Token $access_token `
-        -MaximumRetryCount $http_retry_count `
-        -TimeoutSec $network_timeout `
-        -SkipCertificateCheck `
-        -StatusCodeVariable http_status_upload `
-        -ContentType "multipart/form-data" -Form @{ buildFile = Get-Item -LiteralPath $current_input_file; buildNumber = $build_number; environment = $environment; branchName = $branch_name; ciToolId = $ciToolId; ciToolName = $ciToolName } `
-        5>$null # Redirecting the verbose stream to null to suppress multipart form data content in debug logs; adjust as needed for troubleshooting
-    
-    Write-Debug "Upload Status for $current_input_file : $http_status_upload `n Response: $upload_response"
-
-    # Check for successful response
-    if ($upload_response) {
-        # Extract buildId and buildUploadedAt
-        $zdevAppId = $upload_response.zdevAppId
-        $buildId = $upload_response.buildId
-        $buildUploadedAt = $upload_response.buildUploadedAt
-        $appBuildVersion = $upload_response.zdevUploadResponse.appBuildVersion
-        $uploadedBy = $upload_response.uploadMetadata.uploadedBy
-        $bundleIdentifier = $upload_response.zdevUploadResponse.bundleIdentifier
-        $appVersion = $upload_response.zdevUploadResponse.appVersion
-
-        # Check if variables were extracted successfully
-        if (-not $buildId -or -not $buildUploadedAt -or -not $appBuildVersion -or -not $bundleIdentifier -or -not $appVersion) {
-            Write-Error "Failed to extract application attributes from response for '${current_input_file}'. Skipping this file."
-            $global_exit_code = 1
-            continue
-        } else {
-            Write-Output "Successfully uploaded binary: $current_input_file"
-            Write-Output "buildId: $buildId"
-            Write-Output "buildUploadedAt: $buildUploadedAt"
-            Write-Output "buildNumber (appBuildVersion): $appBuildVersion"
-            Write-Debug "uploadedBy: $uploadedBy"
-            Write-Output "bundleIdentifier: $bundleIdentifier"
-            Write-Output "appVersion: $appVersion"
-        }
-    } else {
-        Write-Error "Failed to upload file: '${current_input_file}'. HTTP Status: $http_status_upload. Skipping this file."
-        $global_exit_code = 1
-        continue
-    }
-
-    # Wait for the server to process the upload
-    Write-Debug "Waiting $processing_delay seconds for the server to process the upload of '${current_input_file}' before proceeding with team assignment and status checks."
-    Start-Sleep -Seconds $processing_delay
-
-    # Assign to a team if this is a new application - teamId is null
-    $teamId = $upload_response.teamId # From current file's upload response
-    if ($null -eq $teamId) {
-        Write-Output "Application from '${current_input_file}' appears to be new. Assigning it to team '${team_name}'."
-
-        # Fetch the list of teams using the access token
-        $teams_response = Invoke-RestMethod -Uri "$server_url$teams_url" -Method Get `
-            -Authentication Bearer -Token $access_token `
-            -StatusCodeVariable http_status_teams `
-            -ErrorAction SilentlyContinue
-        Write-Debug "Team List Status: $http_status_teams `n Response: $teams_response"
-
-        if ($teams_response) {
-            $teamId = $teams_response.content | Where-Object { $_.name -eq $team_name } | Select-Object -ExpandProperty id
-
-            if (-not $teamId) {
-                Write-Error "For file '${current_input_file}': Failed to extract teamId for the team named '${team_name}'. Please ensure you have granted the Authorization token the 'view teams' permission. Skipping this file."
-                $global_exit_code = 1
-                continue
-            } else {
-                Write-Output "Successfully extracted teamId: '${teamId}' for Team named: '${team_name}' for app from '${current_input_file}'."
-
-                # Perform the second API call to complete the upload
-                $second_response_body = Invoke-RestMethod -Uri "$server_url$complete_upload_url/$zdevAppId/upload" -Method Put `
-                    -Authentication Bearer -Token $access_token `
-                    -ContentType "application/json" `
-                    -SkipHttpErrorCheck `
-                    -StatusCodeVariable http_status_assign `
-                    -Body (@{ teamId = $teamId; buildNumber = $appBuildVersion } | ConvertTo-Json)
-                Write-Debug "Complete Upload Status for $current_input_file : $http_status_assign `n Response: $second_response_body"
-
-                if (([int]$http_status_assign) -ge 400) {
-                    Write-Warning "Failed to assign the application from '${current_input_file}' to the specified team. HTTP Status: $http_status_assign. Response: $($second_response_body | ConvertTo-Json -Depth 5). Although the scan will complete, the results will not be visible in the console UI for this app."
+$index = 0
+foreach ($file in $files) {
+    $index++
+    $inputPath = $file.FullName
+    Write-Output "--- Processing file $index of $($files.Count): $inputPath ---"
+    try {
+        $upload = Invoke-ZScanRequest -Label "Upload of $inputPath" -Operation {
+            $status = 0
+            $body = Invoke-RestMethod -Uri "$server_url/api/zdev-upload/public/v1/uploads/build" -Method Post `
+                -Authentication Bearer -Token $access_token -TimeoutSec $network_timeout `
+                -AllowUnencryptedAuthentication:$($server_url.StartsWith("http://")) `
+                -SkipHttpErrorCheck -StatusCodeVariable status `
+                -Form @{
+                    buildFile = Get-Item -LiteralPath $inputPath
+                    notifyUploader = "false"
+                    buildNumber = $build_number
+                    environment = $environment
+                    branchName = $branch_name
+                    ciToolId = "ADO"
+                    ciToolName = "Azure DevOps"
                 }
-            }
-        } else {
-            Write-Warning "For file '${current_input_file}': Failed to extract the list of teams from your console (HTTP Status: $http_status_teams). Although the scan will complete, the results will not be visible in the console UI for this app. Please ensure the 'view teams' permission is granted."
+            [pscustomobject]@{ StatusCode = [int]$status; Body = $body }
         }
-    }
+        $buildId = Get-PropertyValue $upload.Body "buildId"
+        $appId = Get-PropertyValue $upload.Body "zdevAppId"
+        $teamId = Get-PropertyValue $upload.Body "teamId"
+        if (-not $buildId) { throw "Upload of $inputPath returned a malformed response without buildId." }
+        Write-Output "Upload successful for $inputPath; buildId: $buildId"
 
-    # If no need to wait for report, we're done with this file
-    if (-not $wait_for_report) {
-        Write-Output "'wait_for_report' is false. Upload of '${current_input_file}' submitted. Moving to next file if any."
-        continue # To the next file in $files_to_process
-    }
-
-    # Check the Status in a loop - wait for Interval
-    $start_time = $last_refresh_time = Get-Date
-    $timeout_occurred = $false
-    while ($true) {
-        # Check if timeout has been exceeded
-        $elapsed_seconds = (Get-Date) - $start_time
-        if ($elapsed_seconds.TotalSeconds -gt $report_timeout) {
-            Write-Output "Report generation timeout exceeded for file '${current_input_file}' (Build ID: $buildId). Report will be available in the console. Continuing to next file."
-            Write-Debug "Elapsed time: $($elapsed_seconds.TotalSeconds) seconds. Timeout: $report_timeout seconds."
-            $timeout_occurred = $true
-            break
-        }
-
-        # check if it's time to refresh the access token (refresh every $oken_refresh_interval minutes as a precaution, even if tokens typically last longer)
-        $time_since_last_refresh = (Get-Date) - $last_refresh_time
-        if ($time_since_last_refresh.TotalMinutes -ge $token_refresh_interval) {
-            Write-Debug "Refreshing access token as a precaution (last refresh was $($time_since_last_refresh.TotalMinutes) minutes ago) for file '$current_input_file' (Build ID: $buildId)."
-            
-            # Refresh the access token
-            $old_access_token = $access_token
-            $response = Invoke-RestMethod -Uri "$server_url$refresh_token_url" -Method Post `
-                -ContentType "application/json" -Body (@{ refreshToken = $refresh_token } | ConvertTo-Json)
-
-            Write-Debug "Login Response: $response"
-
-            # Check if the call was successful
-            if ($response) {
-                $access_token = $response.accessToken
-
-                # Check if access token is found
-                if ($access_token) {
-                    $refresh_token = $response.refreshToken
-                    Write-Output "Successfully refreshed access token."
-
-                    # convert to secure string as required by Invoke-RestMethod
-                    $access_token = ConvertTo-SecureString $access_token -AsPlainText -Force
-
-                    $last_refresh_time = Get-Date # Update the last refresh time
+        if ($null -eq $teamId -and $appId) {
+            try {
+                Start-Sleep -Seconds $status_poll_interval_seconds
+                $teamsResponse = Invoke-ZScanApi -Uri "$server_url/api/auth/public/v1/teams" -Authenticated -Label "Team list request"
+                $teams = Get-PropertyValue $teamsResponse.Body "content"
+                $team = @($teams | Where-Object { $_.name -eq $team_name } | Select-Object -First 1)
+                if ($team.Count -eq 0 -and $team_name -ne "Default") {
+                    Write-Output "Team '$team_name' not found; falling back to Default."
+                    $team = @($teams | Where-Object { $_.name -eq "Default" } | Select-Object -First 1)
+                }
+                if ($team.Count -eq 0) {
+                    Write-Warning "Could not find team '$team_name' or Default; continuing with scan."
                 } else {
-                    Write-Error "Access token not found in response. Restoring the old access token. Check Debug logs for details."
-                    # Restore the old access token
-                    $access_token = $old_access_token
+                    $targetTeamId = Get-PropertyValue $team[0] "id"
+                    $null = Invoke-ZScanApi -Uri "$server_url/api/zdev-app/public/v1/apps/$appId/upload" `
+                        -Method Put -Authenticated -Label "Team assignment" `
+                        -Body (@{ teamId = $targetTeamId } | ConvertTo-Json -Compress)
+                    Write-Output "App $appId assigned to team '$team_name'."
                 }
+            } catch {
+                Write-Warning "Team assignment failed for ${inputPath}: $(Get-SafeErrorMessage $_). Continuing with scan."
+            }
+        } elseif ($null -eq $teamId) {
+            Write-Warning "Upload did not return an app ID for team assignment; continuing with scan."
+        } else {
+            Write-Output "App $appId already belongs to team ID $teamId."
+        }
+
+        if (-not $wait_for_report -and -not $fail_on_scan_findings) {
+            Write-Output "wait_for_report is false; upload submitted."
+            continue
+        }
+
+        $statusWatch = [System.Diagnostics.Stopwatch]::StartNew()
+        $malformedCount = 0
+        Start-Sleep -Seconds $status_poll_interval_seconds
+        while ($true) {
+            if (((Get-Date) - $lastRefresh).TotalMinutes -ge 15 -and $refreshToken) {
+                try {
+                    $refresh = Invoke-ZScanApi -Uri "$server_url/api/auth/v1/api_keys/access" -Method Post `
+                        -Body (@{ refreshToken = $refreshToken } | ConvertTo-Json -Compress) -Label "Token refresh"
+                    $token = Get-PropertyValue $refresh.Body "accessToken"
+                    if (-not $token) { throw "Token refresh response did not contain an access token." }
+                    $tokenForRedaction = [string]$token
+                    $access_token = ConvertTo-SecureString $token -AsPlainText -Force
+                    $refreshToken = Get-PropertyValue $refresh.Body "refreshToken"
+                    $lastRefresh = Get-Date
+                } catch {
+                    Write-Warning "Token refresh failed: $(Get-SafeErrorMessage $_). Continuing with the current token."
+                    $lastRefresh = Get-Date
+                }
+            }
+            $statusResult = Invoke-ZScanApi -Uri "$server_url/api/zdev-app/public/v1/assessments/status?buildId=$([uri]::EscapeDataString([string]$buildId))" `
+                -Authenticated -ReturnHttpErrors -Label "Assessment status request"
+            $status = [int]$statusResult.StatusCode
+            if ($status -eq 401 -or $status -eq 403) { throw "Assessment status request failed authentication (HTTP $status)." }
+            if ($status -eq 0 -or $status -eq 404 -or $status -in $transientHttpStatuses) {
+                Write-Output "Assessment is not ready (HTTP $status); polling again."
+            } elseif ($status -lt 200 -or $status -ge 300) {
+                throw "Assessment status request failed with HTTP status $status."
             } else {
-                Write-Error "Unable to refresh access token. Restoring the old access token. Check Debug logs for details."
-                # Restore the old access token
-                $access_token = $old_access_token
+                $metadata = Get-PropertyValue $statusResult.Body "zdevMetadata"
+                $analysis = Get-PropertyValue $metadata "analysis"
+                if ($null -eq $metadata -or $null -eq $analysis -or [string]$analysis -eq "") {
+                    $malformedCount++
+                    if ($malformedCount -ge $retry_attempts) { throw "Assessment status was malformed $malformedCount times in a row." }
+                    Write-Warning "Assessment status response was malformed; retrying ($malformedCount of $retry_attempts)."
+                } elseif ([string]$analysis -eq "Failed") {
+                    throw "zScan analysis reported Failed for buildId $buildId; no report was produced."
+                } elseif ([string]$analysis -eq "Done") {
+                    $assessmentId = Get-PropertyValue $statusResult.Body "id"
+                    if (-not $assessmentId) { throw "Completed assessment did not return an assessment ID." }
+                    break
+                } else {
+                    $malformedCount = 0
+                    Write-Output "zScan status for buildId $buildId is $analysis."
+                }
+            }
+            if ($statusWatch.Elapsed.TotalSeconds -ge $statusTimeoutSeconds) {
+                $statusTimeoutText = if ($report_timeout -gt 0) { "$report_timeout second(s)" } else { "$status_timeout_minutes minute(s)" }
+                throw "Timed out after $statusTimeoutText waiting for assessment $buildId."
+            }
+            Start-Sleep -Seconds $status_poll_interval_seconds
+        }
+        Write-Output "zScan finished; assessment ID: $assessmentId."
+
+        $formatsToDownload = @($formats)
+        if ($fail_on_scan_findings -and $formatsToDownload -notcontains "json") { $formatsToDownload += "json" }
+        $downloaded = @{}
+        foreach ($format in $formatsToDownload) {
+            $evaluationOnly = $fail_on_scan_findings -and $format -eq "json" -and $formats -notcontains "json"
+            if ($evaluationOnly) {
+                $destination = Join-Path $report_location "zscan-eval-$([guid]::NewGuid().ToString('N')).json"
+            } else {
+                $destination = Get-ReportPath -InputPath $inputPath -AssessmentId $assessmentId -Format $format `
+                    -FileCount $files.Count -FormatCount $formats.Count
+            }
+            Download-ZScanReport -Format $format -AssessmentId $assessmentId -Destination $destination
+            $downloaded[$format] = $destination
+            if (-not $evaluationOnly) {
+                $reportFiles.Add($destination)
+                Write-Output "$($format.ToUpperInvariant()) report saved to: $destination"
             }
         }
 
-        # Check the Status
-        $status_check_response = Invoke-RestMethod -Uri "$server_url$status_url$buildId" -Method Get `
-            -Authentication Bearer -Token $access_token `
-            -SkipHttpErrorCheck `
-            -StatusCodeVariable http_status_scan_status `
-            -ContentType "application/json"
-
-        Write-Debug "Status Response for $current_input_file (Build ID: $buildId): $http_status_scan_status"
-        if ($status_check_response) {
-            $ScanStatus = $status_check_response.zdevMetadata.analysis
-
-            if ($ScanStatus -eq "Done") {
-                $AssessmentID = $status_check_response.id
-                Write-Output "Scan $AssessmentID for file '${current_input_file}' is Done."
-                break
-            } else {
-                Write-Output "Scan for '${current_input_file}' is not completed. Status: $ScanStatus. Waiting for $polling_interval seconds."
+        if ($fail_on_scan_findings) {
+            try {
+                try {
+                    $jsonReport = Get-Content -LiteralPath $downloaded["json"] -Raw | ConvertFrom-Json
+                } catch {
+                    throw "Unable to parse the JSON report required for scan evaluation: $(Get-SafeErrorMessage $_)"
+                }
+                if (Test-ScanFindings -Report $jsonReport -InputPath $inputPath -AssessmentId $assessmentId) { $exitCode = 1 }
+            } finally {
+                if ($formats -notcontains "json" -and $downloaded["json"]) {
+                    Remove-Item -LiteralPath $downloaded["json"] -Force
+                }
             }
-        } else {
-            Write-Debug "Status Response for $current_input_file : $status_check_response"
-            Write-Error "Error Checking the Status of Scan for '${current_input_file}' (Build ID: $buildId). HTTP Status: $http_status_scan_status. Check debug logs. Will retry."
-            # This error is within the retry loop for status, so it will sleep and retry as per original logic
         }
-
-        # Sleep for the interval
-        Start-Sleep -Seconds $polling_interval
-    }
-
-    if($timeout_occurred) {
-        # If timeout occurred, skip to the next file without attempting to download the report
-        continue
-    }
-    
-    # Sleep to give the server some time to prepare the report
-    Write-Debug "Waiting an additional $processing_delay seconds before attempting to download the report for '${current_input_file}' to allow the server to prepare the report."
-    Start-Sleep -Seconds $processing_delay
-
-    # Retrieve the report
-    # Figure out report's fully qualified file name
-    [string]$full_report_file_name_current_file = ""
-    $base_name_for_report = [System.IO.Path]::GetFileNameWithoutExtension($current_input_file)
-    if (-not $report_file_name) {
-        if ($report_format -eq "pdf") {
-            $full_report_file_name_current_file = Join-Path $report_location "zscan-results-$base_name_for_report-$AssessmentID.pdf"
-        } elseif ($report_format -eq "sarif") {
-            $full_report_file_name_current_file = Join-Path $report_location "zscan-results-$base_name_for_report-$AssessmentID.sarif"
-        } else {
-            $full_report_file_name_current_file = Join-Path $report_location "zscan-results-$base_name_for_report-$AssessmentID.json"
-        }
-    } else {
-        if ($files_to_process.Count -gt 1) {
-            $input_file_base_for_report_name = [System.IO.Path]::GetFileNameWithoutExtension($current_input_file)
-            $report_file_base_original = [System.IO.Path]::GetFileNameWithoutExtension($report_file_name)
-            $report_file_ext_original = [System.IO.Path]::GetExtension($report_file_name) # includes the dot
-            $full_report_file_name_current_file = Join-Path $report_location "${report_file_base_original}_${input_file_base_for_report_name}${report_file_ext_original}"
-            Write-Warning "Multiple files are processed with 'report_file_name' specified. Modifying report name for '${current_input_file}' to '${full_report_file_name_current_file}'."
-        } else {
-            $full_report_file_name_current_file = Join-Path $report_location $report_file_name
-        }
-    }
-
-    # Download the report
-    if ($report_format -eq "json" -or $report_format -eq "sarif") {
-        Invoke-RestMethod -Uri "$server_url$download_assessment_url/$AssessmentID/$report_format" -Method Get `
-            -Authentication Bearer -Token $access_token `
-            -StatusCodeVariable http_status_download `
-            -OutFile $full_report_file_name_current_file
-        Write-Debug "Download report status for $current_input_file : $http_status_download"
-        if ($http_status_download -ge 200 -and $http_status_download -lt 300) {
-            Write-Output "Report for '${current_input_file}' saved to: $full_report_file_name_current_file"
-            $all_report_files.Add($full_report_file_name_current_file)
-        } else {
-            Write-Error "Failed to download report for '${current_input_file}'. HTTP Status: $http_status_download. Report URL might have been: $server_url$download_assessment_url/$AssessmentID/$report_format"
-            $global_exit_code = 1
-            continue
-        }
-    } elseif ($report_format -eq "pdf") {
-        # Step 1: Get the report URL from the API
-        $pdf_response = Invoke-RestMethod -Uri "$server_url$download_assessment_url/$AssessmentID/report" -Method Get `
-            -Authentication Bearer -Token $access_token `
-            -StatusCodeVariable http_status_download
-        Write-Debug "PDF report API response for ${current_input_file}: ${pdf_response}"
-        $report_url = $pdf_response.cdn_link
-        if (-not $report_url) {
-            Write-Error "Failed to extract report URL from response for '${current_input_file}'."
-            $global_exit_code = 1
-            continue
-        }
-        # Step 2: Download the PDF from the URL
-        try {
-            Invoke-WebRequest -Uri $report_url -OutFile $full_report_file_name_current_file -UseBasicParsing
-            Write-Debug "Downloaded PDF report to $full_report_file_name_current_file"
-            Write-Output "Report for '${current_input_file}' saved to: $full_report_file_name_current_file"
-            $all_report_files.Add($full_report_file_name_current_file)
-        } catch {
-            Write-Error "Failed to download PDF report from $report_url for '${current_input_file}'"
-            $global_exit_code = 1
-            continue
-        }
-    }
-    
-} # End foreach ($current_file_info in $files_to_process)
-
-# After the loop
-if ($all_report_files.Count -gt 0) {
-    Write-Output "" #NewLine for readability
-    Write-Output "All reports generated:"
-    $all_report_files | ForEach-Object { Write-Output "- $_" }
-    $env:ZSCAN_REPORT_FILE = $all_report_files -join ','
-    Write-Output "Environment variable ZSCAN_REPORT_FILE set to: $($env:ZSCAN_REPORT_FILE)"
-} else {
-    if ($wait_for_report -and $files_to_process.Count -gt 0) { # Only if we expected reports for processed files
-        Write-Warning "No reports were successfully generated."
-    } elseif ($files_to_process.Count -eq 0) {
-        # This case should be caught earlier, but as a safeguard
-        Write-Output "No files were processed."
+    } catch {
+        Write-Warning "Processing failed for ${inputPath}: $(Get-SafeErrorMessage $_)"
+        $exitCode = 1
     }
 }
 
+if ($reportFiles.Count -gt 0) {
+    Write-Output "All reports generated:"
+    $reportFiles | ForEach-Object { Write-Output "- $_" }
+    $env:ZSCAN_REPORT_FILE = $reportFiles -join ','
+    Write-Output "Environment variable ZSCAN_REPORT_FILE set to: $env:ZSCAN_REPORT_FILE"
+    if ($env:TF_BUILD -eq "True") {
+        $pipelineReportFiles = $env:ZSCAN_REPORT_FILE.Replace('%', '%AZP25').Replace(';', '%3B').Replace(']', '%5D').Replace("`r", '%0D').Replace("`n", '%0A')
+        Write-Host "##vso[task.setvariable variable=ZSCAN_REPORT_FILE]$pipelineReportFiles"
+    }
+} elseif ($wait_for_report -or $fail_on_scan_findings) {
+    Write-Warning "No reports were successfully generated."
+}
 Write-Output "Script finished."
-# Exit with success or error based on individual file processing
-exit $global_exit_code
+exit $exitCode

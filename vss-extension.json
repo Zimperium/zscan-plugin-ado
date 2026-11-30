@@ -1,0 +1,57 @@
+{
+  "manifestVersion": 1,
+  "id": "zscan-azure-devops",
+  "name": "Zimperium zScan",
+  "version": "1.0.0",
+  "publisher": "your-marketplace-publisher-id",
+  "description": "Upload mobile application builds to Zimperium zScan and retrieve security scan reports from Azure Pipelines.",
+  "targets": [
+    {
+      "id": "Microsoft.VisualStudio.Services"
+    }
+  ],
+  "categories": [
+    "Azure Pipelines"
+  ],
+  "content": {
+    "details": {
+      "path": "README.md"
+    },
+    "license": {
+      "path": "LICENSE"
+    }
+  },
+  "repository": {
+    "type": "git",
+    "uri": "https://github.com/Zimperium/zscan-plugin-ado"
+  },
+  "files": [
+    {
+      "path": "ZScan"
+    },
+    {
+      "path": "zScan.ps1",
+      "packagePath": "ZScan/zScan.ps1"
+    },
+    {
+      "path": "README.md",
+      "addressable": true
+    },
+    {
+      "path": "LICENSE",
+      "addressable": true
+    }
+  ],
+  "contributions": [
+    {
+      "id": "zscan",
+      "type": "ms.vss-distributed-task.task",
+      "targets": [
+        "ms.vss-distributed-task.tasks"
+      ],
+      "properties": {
+        "name": "ZScan"
+      }
+    }
+  ]
+}

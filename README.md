@@ -8,7 +8,7 @@ For more information on zScan, please see [Continuous Mobile Application Securit
 
 ## Prerequisites
 
-1. [Powershell v2 Task](https://learn.microsoft.com/en-us/azure/devops/pipelines/tasks/reference/powershell-v2?view=azure-pipelines)
+1. PowerShell 7 (PowerShell Core) on the agent or host.
 2. Zimperium [MAPS](https://www.zimperium.com/mobile-app-protection/) license that includes zScan functionality.
 3. A valid application binary (.ipa, .apk, etc.), either built by the current pipeline or otherwise accessible by the script.
 4. API credentials with permissions to upload binaries. In your console, head over to the Authorizations tab in the Account Management section and generate a new API key. At a minimum, the following permissions are required:
@@ -16,81 +16,139 @@ For more information on zScan, please see [Continuous Mobile Application Securit
 - Common Section: Teams - Manage
 - zScan Section: zScan Apps - Manage, zScan Assessments - View, zScan Builds - Upload
 
-The script has been verified to run on [Linux/Ubuntu](https://aka.ms/ubuntu-22.04-readme)-, [MacOS](https://aka.ms/macOS-14-readme)-, and [Windows](https://aka.ms/windows-2022-readme)-based Microsoft-hosted agents.  Other agents may also work; a working Powershell or Powershell Core installation is required.
+The script has been verified to run on [Linux/Ubuntu](https://aka.ms/ubuntu-22.04-readme)-, [MacOS](https://aka.ms/macOS-14-readme)-, and [Windows](https://aka.ms/windows-2022-readme)-based Microsoft-hosted agents. Other agents may also work if PowerShell 7 is installed.
 
 ## Parameters
 
-We recommend using Azure DevOps [variables](https://learn.microsoft.com/en-us/azure/devops/pipelines/process/variables) to provide parameters to the script, especially sensitive ones like **client_id** and **secret**.  if you decide to use [Secret Variables](https://learn.microsoft.com/en-us/azure/devops/pipelines/process/set-secret-variables), please note that they need to be explicitly bound to the environment available to the script via the `env:` section - see the sample pipeline snippet below.
+Use Azure DevOps [secret variables](https://learn.microsoft.com/en-us/azure/devops/pipelines/process/set-secret-variables) for **client_id** and **secret**. The custom task accepts these as `clientId` and `clientSecret` inputs; when using `PowerShell@2`, bind them to the script environment with the `env:` section as shown below.
 
-### Mandatory
+### Required
 
-These parameters are mandatory, _unless_ a default value is available as described below.
+These parameters are required:
 
-- **server_url**: console base URL, e.g., `https://ziap.zimperium.com/`.
 - **client_id** and **secret**: API credentials that can be obtained from the console (see the [Prerequisites](#prerequisites) section above).
 - **input_file**: the path to the binary or binaries relative to the current workspace. Wildcards are supported, but the script will accept at most 5 files to avoid accidentally uploading too many files. If the pattern matches more than 5 files, you will need to narrow it down. **Note**: Depending on the environment, the script may not be able to access files outside of the current directory or its subdirectories.
-- **team_name**: name of the team to which this application belongs.  This is required only if submitting the application for the first time; values are ignored if the application already exists in the console and assigned to a team.  If not supplied, the application will be assigned to the 'Default' team
-- **report_format**: the format of the scan report. Supported values are 'json', 'sarif' (default), and 'pdf'. For more information on the SARIF format, please see [OASIS Open](https://docs.oasis-open.org/sarif/sarif/v2.1.0/sarif-v2.1.0.html). Use 'pdf' to download a PDF report (requires an extra API call).
 
 ### Optional
 
 These parameters are optional, but may be used to supply additional information about the build and/or control the plugin's output.
 
+- **console_url**: zConsole base URL, e.g., `https://ziap.zimperium.com`. The legacy **server_url** parameter is also supported. If neither is supplied, the script uses `https://<client_env>.zimperium.com` when `client_env` is set, otherwise `https://zc202.zimperium.com`. HTTPS is recommended; an explicitly configured HTTP URL sends credentials and bearer tokens without transport encryption.
+- **team_name**: team to assign a new application to (default: `Default`). If that team is unavailable, the script falls back to the `Default` team. Existing app team assignments are left unchanged.
+- **report_format**: `sarif` (default), `json`, `pdf`, a comma/space-separated list of formats, or `all`. For information on SARIF, see [OASIS Open](https://docs.oasis-open.org/sarif/sarif/v2.1.0/sarif-v2.1.0.html). When multiple formats are requested, each is downloaded from the same assessment.
 - **report_location**: destination folder for the vulnerability report. If not provided, the report is stored in the current workspace. Report location and name are important for [Pipeline Artifact](https://learn.microsoft.com/en-us/azure/devops/pipelines/tasks/reference/publish-pipeline-artifact-v1) collection.
 - **report_file_name**: filename of the report. If not provided, the filename will be patterned as follows:
-   - For SARIF: `zscan-results-<input>-<AssessmentID>.sarif`
-   - For JSON: `zscan-results-<input>-<AssessmentID>.json`
-   - For PDF: `zscan-results-<input>-<AssessmentID>.pdf`
-  If multiple files match the provided pattern, the input filename will be appended to the _report_file_name_ to avoid overwriting reports; the extension will be preserved.
-- **wait_for_report**: if set to "true" (default), the script will wait for the assessment report to be complete. Otherwise, the script will exit after uploading the binary to zScan.  The assessment report can be obtained through the console. Report filename and location parameters are ignored. No artifact will be produced.
-- **polling_interval**: wait time for polling the server in seconds. 30 seconds is the default and the minimum acceptable value.
+  - For SARIF: `zscan-results-<input>-<AssessmentID>.sarif`
+  - For JSON: `zscan-results-<input>-<AssessmentID>.json`
+  - For PDF: `zscan-results-<input>-<AssessmentID>.pdf`
+  When multiple input files or report formats are selected, the input name and/or format is added to prevent overwrites. For a single input and format, the supplied name is used as-is.
+- **wait_for_report**: if `true` (default), wait for analysis and download reports. If `false`, exit after upload. This setting is overridden when `fail_on_scan_findings` is enabled because scan evaluation requires the report.
+- **fail_on_scan_findings**: fail the script (nonzero exit code) if findings meet the configured criteria (default: `false`).
+- **scan_evaluation_mode**: `any_finding` (default) or `unaccepted_finding_only`.
+- **minimum_severity**: `informational`, `low` (default), `medium`, `high`, or `critical`. `Best Practices` findings are excluded from gating.
+- **retry_attempts**: number of attempts for transient API/upload failures, 1–10 (default: `3`).
+- **retry_delay_seconds**: initial retry delay in seconds, 0–60 (default: `5`).
+- **retry_backoff_factor**: exponential retry multiplier, 1–5 (default: `2`).
+- **status_timeout_minutes**: maximum assessment wait, 1–360 minutes (default: `45`).
+- **status_poll_interval_seconds**: status polling interval, 5–300 seconds (default: `30`).
+- **report_timeout_minutes**: maximum wait per report, 1–180 minutes (default: `20`).
+- **report_poll_interval_seconds**: report polling interval, 1–120 seconds (default: `6`).
+- **network_timeout**: timeout for an individual HTTP request, in seconds (default: `600`).
 - **branch_name**: source code branch that the build is based on.
 - **build_number**: application build number.
 - **environment**: target environment, e.g., uat, dev, prod.
+- **client_env**: legacy console environment mnemonic used to build the default console URL when `console_url` and `server_url` are omitted.
+- **polling_interval** and **report_timeout**: legacy aliases for status polling interval and assessment timeout, both in seconds. Prefer **status_poll_interval_seconds** and **status_timeout_minutes**.
 
 **Note:**
-- The script supports enhanced diagnostic output if the `-Debug` parameter is supplied. You can use this output to troubleshoot problems with the script. Be advised that **debug output may include sensitive information**, such as authorization tokens. Use at your own risk.
-- When using `report_format: pdf`, the script will first request a download URL from the API, then download the PDF from that URL. This is handled automatically for each file.
-- SARIF, JSON, and PDF reports are saved with the appropriate extension and include the input filename and assessment ID for uniqueness.
+
+- Transient upload/API errors are retried with bounded exponential backoff. Assessment status treats transient `404`, `408`, `429`, `500`, `502`, `503`, and `504` responses as pending. Report downloads are polled for transient `404`, `425`, `408`, `429`, `500`, `502`, `503`, `504`, and network errors.
+- When `fail_on_scan_findings` is enabled and JSON was not requested, JSON is fetched from the same assessment for evaluation only and then removed; it is not added to `ZSCAN_REPORT_FILE`.
+- PDF reports are retrieved by requesting a temporary download URL and downloading the report from that URL.
+- The script avoids logging credentials, bearer tokens, or signed report URLs.
 
 ## Usage
 
-The script is meant to be executed by the Azure DevOps [PowerShell v2 Task](https://learn.microsoft.com/en-us/azure/devops/pipelines/tasks/reference/powershell-v2).  However, it can be used in any environment with PowerShell installed, e.g., from a command-line prompt or another CI/CD environment.
+### Custom Azure Pipelines task
 
-The script can be downloaded from our public repository just before the execution or made available on the agent through other means.  Please refer to Microsoft documentation for more information on configuring [self-hosted agents](https://learn.microsoft.com/en-us/azure/devops/pipelines/agents/agents#self-hosted-agents).
+This repository includes a custom Azure DevOps task packaged as an extension. Install the extension in your Azure DevOps organization, then use `ZScan@1` in YAML pipelines:
 
-Here's a _sample_ zScan pipeline snippet that downloads the script and uploads an (already-built) Android application to zScan:
+```yaml
+- task: ZScan@1
+  displayName: Scan with zScan
+  inputs:
+    clientId: $(ZSCAN_CLIENT_ID)
+    clientSecret: $(ZSCAN_CLIENT_SECRET)
+    inputFile: '$(Build.SourcesDirectory)/app/build/outputs/apk/debug/*.apk'
+    consoleUrl: https://ziap.zimperium.com
+    reportFormat: sarif
+    failOnScanFindings: false
+
+- task: PublishPipelineArtifact@1
+  displayName: Publish zScan reports
+  condition: succeededOrFailed()
+  inputs:
+    targetPath: $(Build.ArtifactStagingDirectory)
+    artifact: zscan-reports
+```
+
+Define `ZSCAN_CLIENT_ID` and `ZSCAN_CLIENT_SECRET` as pipeline variables, and mark the secret variable as secret. The task runs with PowerShell 7 (`pwsh`), saves reports under `$(Build.ArtifactStagingDirectory)` by default, and sets `ZSCAN_REPORT_FILE` as a pipeline variable containing the generated report paths.
+
+To test the task before a public release, set `publisher` in [vss-extension.json](./vss-extension.json) to your registered Visual Studio Marketplace publisher ID and package the extension:
+
+```sh
+npx --yes tfx-cli extension create --manifest-globs vss-extension.json
+```
+
+Upload the resulting `.vsix` from the [Visual Studio Marketplace publisher portal](https://marketplace.visualstudio.com/manage). Share the extension with a test organization and install it there; it isn't publicly visible unless you publish it publicly. For each update, increment both the extension version in `vss-extension.json` and the task version in [task.json](./ZScan/task.json), then package and upload the new version.
+
+### Alternative: use the script with PowerShell@2
+
+If you don't want to install the custom extension, you can invoke `zScan.ps1` using the built-in [PowerShell@2 task](https://learn.microsoft.com/en-us/azure/devops/pipelines/tasks/reference/powershell-v2):
 
 ```yaml
 - task: PowerShell@2
+  displayName: Scan with zScan
   inputs:
     targetType: 'inline'
-    script:  |
-      # Define the URL of the PowerShell script
-      $scriptUrl = "https://github.com/Zimperium/zscan-plugin-ado/releases/download/v1.1.0/zScan.ps1"
-
-      # Define the local path where the script will be saved
-      $scriptPath = "$(Build.SourcesDirectory)\zScan.ps1"
-
-      # Download the script
-      Invoke-WebRequest -Uri $scriptUrl -OutFile $scriptPath
-
-      # Execute the script
-      # SARIF format (the default)
-      & $scriptPath -server_url 'https://ziap.zimperium.com' -input_file '$(Build.SourcesDirectory)/app/build/outputs/apk/debug/*.apk' -client_id ${env:ZSCAN_CLIENT_ID} -secret ${env:ZSCAN_CLIENT_SECRET} -branch_name $(Build.SourceBranchName) -build_number $(Build.BuildNumber)
-
-      # **OR**
-
-      # PDF format
-      & $scriptPath -server_url 'https://ziap.zimperium.com' -input_file '$(Build.SourcesDirectory)/app/build/outputs/apk/debug/*.apk' -client_id ${env:ZSCAN_CLIENT_ID} -secret ${env:ZSCAN_CLIENT_SECRET} -branch_name $(Build.SourceBranchName) -build_number $(Build.BuildNumber) -report_format pdf
-
-      Write-Output "Report(s): ${env:ZSCAN_REPORT_FILE}"
+    pwsh: true
+    script: |
+      & '$(Build.SourcesDirectory)/zScan.ps1' `
+        -console_url 'https://ziap.zimperium.com' `
+        -input_file '$(Build.SourcesDirectory)/app/build/outputs/apk/debug/*.apk' `
+        -branch_name '$(Build.SourceBranchName)' `
+        -build_number '$(Build.BuildNumber)' `
+        -report_format 'sarif'
   env:
+    ZSCAN_CLIENT_ID: $(ZSCAN_CLIENT_ID)
     ZSCAN_CLIENT_SECRET: $(ZSCAN_CLIENT_SECRET)
+
+- task: PublishPipelineArtifact@1
+  displayName: Publish zScan reports
+  condition: succeededOrFailed()
+  inputs:
+    targetPath: $(Build.ArtifactStagingDirectory)
+    artifact: zscan-reports
 ```
 
-The above example assumes that the client id and client secret variables are correctly configured (the latter using a secret variable), and the input file filename is correct. The environment variable `ZSCAN_REPORT_FILE` will contain a comma-separated list of all generated report files.
-You can adjust the script URL to point to the tag/release of your choice.
+Check out this repository in the pipeline or download `zScan.ps1` from a pinned release before invoking it. The script reads credentials from the environment, and `ZSCAN_REPORT_FILE` contains a comma-separated list of generated reports.
+
+### Run zScan.ps1 outside Azure DevOps
+
+Install PowerShell 7, set the API credentials in your environment, and run the script directly. For macOS or Linux:
+
+```sh
+export ZSCAN_CLIENT_ID='<client-id>'
+export ZSCAN_CLIENT_SECRET='<client-secret>'
+
+pwsh -File ./zScan.ps1 \
+  -console_url 'https://ziap.zimperium.com' \
+  -input_file './artifacts/app.apk' \
+  -report_location './reports' \
+  -report_format 'sarif'
+```
+
+On Windows, set `$env:ZSCAN_CLIENT_ID` and `$env:ZSCAN_CLIENT_SECRET` in PowerShell, then run `.\zScan.ps1` with the same parameters. Credentials can also be supplied with the `-client_id` and `-secret` parameters. The script prints the generated report paths; `ZSCAN_REPORT_FILE` is set in the script's process and isn't automatically propagated to a parent shell when launched with `pwsh -File`.
 
 ## License
 
