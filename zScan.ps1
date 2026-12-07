@@ -155,7 +155,7 @@ function Get-ReportPath {
     return Join-Path $report_location $name
 }
 
-function Refresh-ZScanAccessToken {
+function Update-ZScanAccessToken {
     if (((Get-Date) - $lastRefresh).TotalMinutes -lt 15 -or -not $refreshToken) { return }
     try {
         $refresh = Invoke-ZScanApi -Uri "$server_url/api/auth/v1/api_keys/access" -Method Post `
@@ -171,6 +171,8 @@ function Refresh-ZScanAccessToken {
         $script:lastRefresh = Get-Date
     }
 }
+
+Set-Alias -Name Refresh-ZScanAccessToken -Value Update-ZScanAccessToken
 
 function Get-FindingSeverity {
     param($Finding)
@@ -243,7 +245,7 @@ function Invoke-ZScanApi {
     }
 }
 
-function Download-ZScanReport {
+function Get-ZScanReport {
     param([string]$Format, [string]$AssessmentId, [string]$Destination)
     $tempPath = "$Destination.$([guid]::NewGuid().ToString('N')).tmp"
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
