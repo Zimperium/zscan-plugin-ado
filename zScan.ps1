@@ -1,18 +1,32 @@
+<#
+.SYNOPSIS
+Uploads mobile build artifacts to zScan, waits for analysis, and downloads reports.
+
+.DESCRIPTION
+This script supports both Azure DevOps task parameters and legacy direct-invocation
+parameters. Credentials are treated as sensitive values and are cleared or redacted
+where practical before errors are reported.
+#>
 param(
+    # Legacy console_url/server_url and client_env parameters remain for existing callers.
     [string]$server_url, # Legacy Azure DevOps parameter
     [string]$console_url,
     [string]$client_env,
+    # API credentials default to environment variables so callers do not need to embed secrets.
     [string]$client_id = $env:ZSCAN_CLIENT_ID,
     [string]$secret = $env:ZSCAN_CLIENT_SECRET,
     [string]$team_name = "Default",
     [Parameter(Mandatory)][string]$input_file,
+    # Report format can contain one format or a comma/semicolon/space-separated list.
     [string]$report_format = "sarif",
     [string]$report_location = ".",
     [string]$report_file_name,
+    # Boolean task parameters arrive as objects in Azure DevOps, so they are normalized later.
     [object]$wait_for_report = "true",
     [int]$report_timeout,
     [int]$polling_interval,
     [int]$network_timeout = 600,
+    # Pipeline metadata is forwarded with the uploaded build for traceability.
     [string]$branch_name,
     [string]$build_number,
     [string]$environment,
@@ -29,12 +43,15 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+# HTTP responses in these lists are safe to retry because they commonly indicate
+# temporary service or network saturation rather than an invalid request.
 $transientHttpStatuses = @(408, 429, 500, 502, 503, 504)
 $transientReportStatuses = @(0, 404, 425, 408, 429, 500, 502, 503, 504)
 $supportedFormats = @("sarif", "json", "pdf")
 $tokenForRedaction = $null
 
 function Get-PropertyValue {
+    # API payload shapes vary; this helper returns null instead of leaking property lookup exceptions.
     param($Object, [string]$Name)
     if ($null -eq $Object -or $null -eq $Object.PSObject.Properties[$Name]) { return $null }
     return $Object.PSObject.Properties[$Name].Value
@@ -42,6 +59,7 @@ function Get-PropertyValue {
 
 function Get-SafeErrorMessage {
     param([Parameter(Mandatory)]$ErrorRecord)
+    # Sanitize credentials and URL query data before writing an error to pipeline logs.
     $message = $ErrorRecord.Exception.Message
     foreach ($value in @($client_id, $secret, $tokenForRedaction)) {
         if ($value) { $message = $message.Replace([string]$value, "***") }
@@ -52,6 +70,8 @@ function Get-SafeErrorMessage {
 
 function Test-TransientNetworkError {
     param([Parameter(Mandatory)]$ErrorRecord)
+    # Walk nested exceptions so known network failures are retried even when
+    # PowerShell wraps them in a higher-level HTTP exception.
     $exception = $ErrorRecord.Exception
     while ($null -ne $exception) {
         if ($exception -is [System.Net.WebException]) {
@@ -96,6 +116,7 @@ function Invoke-ZScanRequest {
         [int[]]$RetryableStatusCodes = $transientHttpStatuses,
         [switch]$ReturnHttpErrors
     )
+    # Exponential backoff is capped at 60 seconds to keep pipeline retries bounded.
     for ($attempt = 1; $attempt -le $retry_attempts; $attempt++) {
         try {
             $response = & $Operation
@@ -125,6 +146,7 @@ function Invoke-ZScanRequest {
 
 function Get-ZScanReportFormats {
     param([string]$Value)
+    # "all" expands to every supported format; unsupported names are ignored with a warning.
     $formats = @($Value.ToLowerInvariant() -split '[\s,;|]+' | Where-Object { $_ })
     if ($formats -contains "all") { return $supportedFormats }
     $invalid = @($formats | Where-Object { $_ -notin $supportedFormats } | Select-Object -Unique)
@@ -141,6 +163,8 @@ function Get-ZScanReportFormats {
 
 function Get-ReportPath {
     param([string]$InputPath, [string]$AssessmentId, [string]$Format, [int]$FileCount, [int]$FormatCount)
+    # Avoid filename collisions when an input pattern matches multiple files or
+    # multiple report formats are requested.
     $inputBase = [System.IO.Path]::GetFileNameWithoutExtension($InputPath)
     if (-not $report_file_name) {
         $name = "zscan-results-$inputBase-$AssessmentId.$Format"
@@ -156,6 +180,8 @@ function Get-ReportPath {
 }
 
 function Update-ZScanAccessToken {
+    # Refresh an access token near the 15-minute age threshold; a refresh failure
+    # is non-fatal because the existing token may still be valid.
     if (((Get-Date) - $lastRefresh).TotalMinutes -lt 15 -or -not $refreshToken) { return }
     try {
         $refresh = Invoke-ZScanApi -Uri "$server_url/api/auth/v1/api_keys/access" -Method Post `
@@ -172,10 +198,9 @@ function Update-ZScanAccessToken {
     }
 }
 
-Set-Alias -Name Refresh-ZScanAccessToken -Value Update-ZScanAccessToken
-
 function Get-FindingSeverity {
     param($Finding)
+    # Prefer the human-readable severity; fall back to the API ordinal when needed.
     $severity = Get-PropertyValue $Finding "severity"
     if ($severity -is [string]) {
         $value = $severity.Trim().ToLowerInvariant()
@@ -191,6 +216,8 @@ function Get-FindingSeverity {
 
 function Test-ScanFindings {
     param($Report, [string]$InputPath, [string]$AssessmentId)
+    # Numeric ranks allow the script to compare a finding against minimum_severity.
+    # "Best practices" and unknown findings do not trigger severity failures.
     $ranks = @{
         informational = 0; low = 1; medium = 2; high = 3; critical = 4
         "best practices" = -2; unknown = -1
@@ -224,7 +251,9 @@ function Test-ScanFindings {
 
 function Invoke-ZScanApi {
     param([string]$Uri, [string]$Method = "Get", [string]$Body, [switch]$Authenticated, [switch]$ReturnHttpErrors, [string]$Label = "zScan request")
-    if ($Authenticated) { Refresh-ZScanAccessToken }
+    # Authenticated calls refresh credentials when needed; SkipHttpErrorCheck lets
+    # the shared retry helper consistently handle both HTTP and transport failures.
+    if ($Authenticated) { Update-ZScanAccessToken }
     Invoke-ZScanRequest -Label $Label -ReturnHttpErrors:$ReturnHttpErrors -Operation {
         $status = 0
         $parameters = @{
@@ -247,6 +276,7 @@ function Invoke-ZScanApi {
 
 function Get-ZScanReport {
     param([string]$Format, [string]$AssessmentId, [string]$Destination)
+    # Download to a temporary file first so a partial response cannot replace a valid report.
     $tempPath = "$Destination.$([guid]::NewGuid().ToString('N')).tmp"
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
     $lastStatus = 0
@@ -268,7 +298,7 @@ function Get-ZScanReport {
                     $lastStatus = [int]$download.StatusCode
                 }
             } else {
-                Refresh-ZScanAccessToken
+                Update-ZScanAccessToken
                 $download = Invoke-ZScanRequest -Label "$($Format.ToUpperInvariant()) report download" -ReturnHttpErrors -Operation {
                     $response = Invoke-WebRequest -Uri "$server_url/api/zdev-app/public/v1/assessments/$AssessmentId/$Format" `
                         -Authentication Bearer -Token $access_token -TimeoutSec $network_timeout `
@@ -302,6 +332,7 @@ function Get-ZScanReport {
 $exitCode = 0
 $reportFiles = [System.Collections.Generic.List[string]]::new()
 try {
+    # Initial setup validates configuration before any credential or upload API call.
     if (-not $input_file) { throw "Please provide the path to the APK/IPA file(s)." }
     if (-not $client_id -or -not $secret) { throw "Provide client_id and secret as parameters or ZSCAN_CLIENT_ID and ZSCAN_CLIENT_SECRET environment variables." }
     if ($console_url) { $server_url = $console_url }
@@ -328,6 +359,7 @@ try {
     if ($status_poll_interval_seconds -lt 5 -or $status_poll_interval_seconds -gt 300) { throw "status_poll_interval_seconds must be between 5 and 300." }
     if ($report_poll_interval_seconds -lt 1 -or $report_poll_interval_seconds -gt 120) { throw "report_poll_interval_seconds must be between 1 and 120." }
 
+    # Azure DevOps passes booleans as strings or objects; normalize all forms to actual booleans.
     $wait_for_report = ([string]$wait_for_report).Trim().ToLowerInvariant()
     $fail_on_scan_findings = ([string]$fail_on_scan_findings).Trim().ToLowerInvariant()
     if ($wait_for_report -notin @("true", "false")) { throw "wait_for_report must be true or false." }
@@ -353,6 +385,8 @@ try {
         $null = New-Item -ItemType Directory -Path $report_location -Force
     }
 
+    # Login once for the batch, then use the access token for uploads and assessment requests.
+    # Remove the client secret from memory immediately after creating the login payload.
     $login = Invoke-ZScanApi -Uri "$server_url/api/auth/v1/api_keys/login" -Method Post `
         -Body (@{ clientId = $client_id; secret = $secret } | ConvertTo-Json -Compress) -Label "Authentication request"
     $secret = $null
@@ -370,6 +404,8 @@ try {
 
 $index = 0
 foreach ($file in $files) {
+    # Process each matching artifact independently so one failed file does not prevent
+    # later files in the batch from being uploaded.
     $index++
     $inputPath = $file.FullName
     Write-Output "--- Processing file $index of $($files.Count): $inputPath ---"
@@ -397,6 +433,8 @@ foreach ($file in $files) {
         if (-not $buildId) { throw "Upload of $inputPath returned a malformed response without buildId." }
         Write-Output "Upload successful for $inputPath; buildId: $buildId"
 
+        # Older API responses may not include teamId. Resolve and assign the app only when
+        # needed, and treat team assignment failures as non-fatal.
         if ($null -eq $teamId -and $appId) {
             try {
                 Start-Sleep -Seconds $status_poll_interval_seconds
@@ -430,6 +468,7 @@ foreach ($file in $files) {
             continue
         }
 
+        # Poll until the assessment is complete or the configured status timeout expires.
         $statusWatch = [System.Diagnostics.Stopwatch]::StartNew()
         $malformedCount = 0
         Start-Sleep -Seconds $status_poll_interval_seconds
@@ -483,10 +522,13 @@ foreach ($file in $files) {
         }
         Write-Output "zScan finished; assessment ID: $assessmentId."
 
+        # Finding-gated builds need JSON for evaluation even if the caller did not request
+        # it as an output report.
         $formatsToDownload = @($formats)
         if ($fail_on_scan_findings -and $formatsToDownload -notcontains "json") { $formatsToDownload += "json" }
         $downloaded = @{}
         foreach ($format in $formatsToDownload) {
+            # Evaluation-only JSON files are temporary and are removed after the findings check.
             $evaluationOnly = $fail_on_scan_findings -and $format -eq "json" -and $formats -notcontains "json"
             if ($evaluationOnly) {
                 $destination = Join-Path $report_location "zscan-eval-$([guid]::NewGuid().ToString('N')).json"
@@ -494,7 +536,7 @@ foreach ($file in $files) {
                 $destination = Get-ReportPath -InputPath $inputPath -AssessmentId $assessmentId -Format $format `
                     -FileCount $files.Count -FormatCount $formats.Count
             }
-            Download-ZScanReport -Format $format -AssessmentId $assessmentId -Destination $destination
+            Get-ZScanReport -Format $format -AssessmentId $assessmentId -Destination $destination
             $downloaded[$format] = $destination
             if (-not $evaluationOnly) {
                 $reportFiles.Add($destination)
@@ -509,20 +551,25 @@ foreach ($file in $files) {
                 } catch {
                     throw "Unable to parse the JSON report required for scan evaluation: $(Get-SafeErrorMessage $_)"
                 }
+                # A matching finding changes the pipeline exit code to 1; processing can continue
+                # for other files before the script exits.
                 if (Test-ScanFindings -Report $jsonReport -InputPath $inputPath -AssessmentId $assessmentId) { $exitCode = 1 }
             } finally {
+                # Do not expose or retain JSON downloaded solely for exit-code evaluation.
                 if ($formats -notcontains "json" -and $downloaded["json"]) {
                     Remove-Item -LiteralPath $downloaded["json"] -Force
                 }
             }
         }
     } catch {
+        # Per-file failures set an unsuccessful exit code but do not abort the remaining batch.
         Write-Warning "Processing failed for ${inputPath}: $(Get-SafeErrorMessage $_)"
         $exitCode = 1
     }
 }
 
 if ($reportFiles.Count -gt 0) {
+    # Expose successful report paths to downstream Azure DevOps task steps and logging.
     Write-Output "All reports generated:"
     $reportFiles | ForEach-Object { Write-Output "- $_" }
     $env:ZSCAN_REPORT_FILE = $reportFiles -join ','

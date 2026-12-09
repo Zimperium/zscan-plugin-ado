@@ -1,8 +1,18 @@
+<#
+.SYNOPSIS
+Azure DevOps task entry point for zScan.
+
+.DESCRIPTION
+Maps task input environment variables into the script parameters used by zScan.ps1.
+#>
 $ErrorActionPreference = "Stop"
 
+# Azure DevOps exposes secret inputs as environment variables; pass them through
+# the names already supported by the underlying script.
 $env:ZSCAN_CLIENT_ID = $env:INPUT_CLIENTID
 $env:ZSCAN_CLIENT_SECRET = $env:INPUT_CLIENTSECRET
 
+# Build a hashtable so task inputs can be forwarded consistently as named parameters.
 $parameters = @{
     server_url = $env:INPUT_SERVERURL
     console_url = $env:INPUT_CONSOLEURL
@@ -31,9 +41,11 @@ $parameters = @{
     report_poll_interval_seconds = $env:INPUT_REPORTPOLLINTERVALSECONDS
 }
 
+# Resolve zScan.ps1 relative to this entry-point script in the packaged task.
 $zScanScript = Join-Path $PSScriptRoot "zScan.ps1"
 if (-not (Test-Path -LiteralPath $zScanScript -PathType Leaf)) {
     throw "The packaged zScan script was not found at '$zScanScript'."
 }
 
+# @parameters splats the hashtable as named arguments to zScan.ps1.
 & $zScanScript @parameters
